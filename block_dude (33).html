@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Block Dude – side-scrolling viewport</title>
+  <style>
+    body { text-align:center; font-family:system-ui, sans-serif }
+    #wrap { margin:16px auto }
+    canvas { background:#87ceeb; display:block; margin:10px auto }
+    .hint{font-size:14px;color:#333}
+    .controls-top, .controls-bottom { display:flex; gap:10px; justify-content:center; align-items:center; margin:8px auto; flex-wrap:wrap; width:100%; max-width: var(--cw, 700px) }
+    .btn { cursor:pointer; user-select:none; border:none; border-radius:14px; padding:16px 22px; font-size:20px; background:#111; color:#fff; box-shadow:0 2px 6px rgba(0,0,0,.2); touch-action: manipulation; min-width:96px }
+    .btn:active { transform: translateY(1px); opacity:.9 }
+    /* Big, thumb-friendly controls on touch devices */
+    @media (hover: none) and (pointer: coarse) {
+      .btn { padding:22px 28px; font-size:26px; min-width:120px; min-height:64px }
+      .controls-bottom { gap:18px }
+      .controls-bottom .btn { flex: 1 1 calc(33% - 18px); min-width:0 }
+      .controls-top .btn { min-height:56px }
+    }
+    .btn:active { transform: translateY(1px); opacity:.9 }
+    @media (max-width: 480px){
+      .btn{ padding:18px 24px; font-size:22px; min-width:80px }
+      .controls-bottom{ gap:14px }
+    }
+    .btn:active { transform: translateY(1px); opacity:.9 }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <h1>Block Dude</h1>
+    <div class="hint">Use the buttons or keyboard — ←/→ to move (opposite = face-only) • Space pick/drop • R reset • N next</div>
+    <div class="controls-top">
+      <button id="btnReset" class="btn" title="Reset (R)">⟲ Reset</button>
+      <button id="btnNext" class="btn" title="Next (N)">Next ⟶</button>
+    </div>
+    <canvas id="game"></canvas>
+    <div class="controls-bottom">
+      <button id="btnLeft" class="btn" title="Left (←)">⟵</button>
+      <button id="btnPick" class="btn" title="Pick/Drop (Space)">Pick / Drop</button>
+      <button id="btnRight" class="btn" title="Right (→)">⟶</button>
+    </div>
+  </div>
+<script>
+window.onload = () => {
+  let TILE = 20;              // world tile size (responsive)
+  const VIEW_COLS = 10;         // visible width in tiles (requested)
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const wrap = document.getElementById('wrap');
+
+  // HiDPI scale for crisper visuals
+  function setupHiDPI(w, h){
+    const dpr = Math.max(1, Math.floor(window.devicePixelRatio || 1));
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  // ---------- Level builders ----------
+  function makeFlatLevel(cols, rows, doorX, doorH, blocksCount) {
+    const g = Array.from({length: rows}, (_,y) => Array.from({length: cols}, (_,x) =>
+      (y===0||y===rows-1||x===0||x===cols-1) ? '#':' '));
+    const floorY = rows-2; // inside floor row
+    const doorY = floorY - doorH;
+    g[doorY][doorX] = 'E';
+    g[floorY][2] = 'P'; // player start
+    for(let i=0;i<blocksCount;i++) g[floorY][4+i] = 'B';
+    return g;
+  }
+
+  function makeLevel2(){
+    const g = makeFlatLevel(50, 10, 42, 1, 7); // easy door, 7 movable blocks
+    const floorY = 8;
+    // immovable obstacle platform (X) two-high (creates a low ceiling)
+    for(let x=18; x<=26; x++) g[floorY-1][x] = 'X'; // y=7
+    for(let x=20; x<=24; x++) g[floorY-2][x] = 'X'; // y=6 (center higher)
+    return g;
+  }
+
+  function makeLevel4(){
+    // Hard: high door (h=5 → need 15 blocks). User asked for +2 extra and spread around.
+    const g = makeFlatLevel(50, 10, 46, 5, 0); // start with 0 placed, we’ll position them manually
+    const floorY = 8;
+
+    // X twin-towers barrier you must staircase over
+    for(let y=6; y<=8; y++){ g[y][20] = 'X'; g[y][21] = 'X'; }
+    // overhead braces that complicate carrying near mid-map
+    for(let x=30; x<=36; x++) g[7][x] = 'X';
+    // floor stubs near the door to force offset stacking
+    g[floorY][44] = 'X'; g[floorY][45] = 'X';
+
+    // Distribute 17 boulders across the map (6 left of wall, 2 atop wall, 6 right field, 2 above stubs, 1 mid-high)
+    const Bs = [
+      // left ground
+      [5,floorY],[8,floorY],[11,floorY],[14,floorY],[16,floorY],[18,floorY],
+      // atop towers (supported by X at y=6)
+      [20,5],[21,5],
+      // right ground
+      [24,floorY],[27,floorY],[34,floorY],[37,floorY],[40,floorY],[43,floorY],
+      // above door stubs
+      [44,7],[45,7],
+      // mid-high above brace
+      [31,6]
+    ];
+    for (const [bx,by] of Bs) g[by][bx] = 'B';
+
+    return g;
+  }
+
+  const L1 = makeFlatLevel(50, 10, 25, 2, 6);   // need 3 blocks, give 6 (solvable)
+  const L2 = makeLevel2();                       // includes immovable obstacles
+  const L3 = makeFlatLevel(50, 10, 10, 4, 10);  // need 10 blocks, give 10
+  const L4 = makeLevel4();
+  const LEVELS = [L1, L2, L3, L4];
+
+  // ---------- Game state ----------
+  let li = 0;           // level index
+  let grid, ROWS, COLS; // dynamic dims per level
+  let player, exit;
+  let camX = 0;         // camera left edge (in tiles)
+
+  // ---------- Procedural textures ----------
+  const tex = {};
+  function makeOffscreen(w,h){ const c=document.createElement('canvas'); c.width=w; c.height=h; return c; }
+  function rand(){ return Math.random(); }
+  function lerp(a,b,t){ return a + (b-a)*t; }
+  function hexToRgb(hex){ const n=parseInt(hex.replace('#',''),16); return {r:(n>>16)&255,g:(n>>8)&255,b:n&255}; }
+  function noiseCanvas(w,h, tintA, tintB){
+    const c = makeOffscreen(w,h), x = c.getContext('2d');
+    const img = x.createImageData(w,h);
+    const a = hexToRgb(tintA), b = hexToRgb(tintB);
+    for(let i=0;i<w*h;i++){
+      const t = (rand()+rand()+rand()+rand())/4; // smoother-ish noise
+      const r = Math.round(lerp(a.r,b.r,t));
+      const g = Math.round(lerp(a.g,b.g,t));
+      const bch= Math.round(lerp(a.b,b.b,t));
+      img.data[i*4+0]=r; img.data[i*4+1]=g; img.data[i*4+2]=bch; img.data[i*4+3]=255;
+    }
+    x.putImageData(img,0,0);
+    return c;
+  }
+  function brushedMetal(w,h){
+    const c=makeOffscreen(w,h), x=c.getContext('2d');
+    const grad=x.createLinearGradient(0,0,w,0);
+    grad.addColorStop(0,'#8c8f93'); grad.addColorStop(0.5,'#c9ccd1'); grad.addColorStop(1,'#8c8f93');
+    x.fillStyle=grad; x.fillRect(0,0,w,h);
+    x.globalAlpha=0.15; x.fillStyle='#fff';
+    for(let i=0;i<h;i+=2){ x.fillRect(0,i,w,1); }
+    x.globalAlpha=1;
+    return c;
+  }
+  function makeTextures(){
+    tex.stone = ctx.createPattern(noiseCanvas(64,64,'#6b6862','#8e8c87'), 'repeat');
+    tex.concrete = ctx.createPattern(noiseCanvas(64,64,'#b8b8b8','#d9d9d9'), 'repeat');
+    tex.steel = ctx.createPattern(brushedMetal(128,32), 'repeat');
+    tex.wood = ctx.createPattern(noiseCanvas(64,64,'#7a573a','#9a6c45'), 'repeat');
+    tex.rock = ctx.createPattern(noiseCanvas(128,128,'#6e6b65','#9a968f'), 'repeat');
+  }
+
+
+  // ----- Responsive canvas sizing -----
+  function resizeCanvas(){
+    // Fit up to 90% width and 80% height of the window
+    if(!ROWS){ return; }
+    const targetW = Math.floor(Math.min(window.innerWidth*0.9 / VIEW_COLS, window.innerHeight*0.8 / ROWS));
+    TILE = Math.max(28, Math.min(targetW, 72)); // clamp for comfort
+    setupHiDPI(VIEW_COLS*TILE, ROWS*TILE);
+    const cw = VIEW_COLS*TILE;
+    wrap.style.width = (cw + 20) + 'px';
+    wrap.style.setProperty('--cw', cw + 'px');
+  }
+
+  function updateCamera(){
+    const half = Math.floor(VIEW_COLS/2);
+    camX = Math.max(0, Math.min(COLS - VIEW_COLS, player.x - half));
+  }
+
+  function load(i=li){
+    li=i; grid = LEVELS[li].map(r=>r.slice());
+    ROWS = grid.length; COLS = grid[0].length;
+    // viewport is 10 tiles wide, full height (responsive TILE)
+    resizeCanvas();
+    player = {x:1,y:1,face:1,carry:false}; exit={x:1,y:1};
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+      if(grid[y][x]==='P'){ player.x=x; player.y=y; grid[y][x]=' '; }
+      if(grid[y][x]==='E'){ exit.x=x; exit.y=y; grid[y][x]=' '; }
+    }
+    if(!tex.stone) makeTextures();
+    settleWorld();
+    updateCamera();
+    draw();
+  }
+
+  // keep canvas sized with the window
+  window.addEventListener('resize', ()=>{ resizeCanvas(); draw(); });
+
+  // ---------- Helpers ----------
+  const inb=(x,y)=> x>=0 && x<COLS && y>=0 && y<ROWS;
+  const solid=(x,y)=> !inb(x,y) || grid[y][x]==='#' || grid[y][x]==='B' || grid[y][x]==='X';
+  const empty=(x,y)=> inb(x,y) && grid[y][x]===' ';
+  const tri=n=> n*(n+1)/2;
+  function flatStats(){
+    const floorY = ROWS-2;
+    const h = floorY - exit.y; // height to climb
+    let blocks=0; for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++) if(grid[y][x]==='B') blocks++;
+    return {h, blocks, need: tri(h)};
+  }
+
+  // Carry headroom checks
+  const headClearAt=(x,y)=> !player.carry || empty(x, y-1);
+  const headClearAfterClimb=(x,y)=> !player.carry || empty(x, y-2);
+
+  // ---------- Physics: world & player ----------
+  function settleWorld(){
+    // Let all movable blocks fall until supported. Treat player as solid to avoid overlap.
+    let moved;
+    do {
+      moved = false;
+      for(let y=ROWS-2; y>=1; y--){
+        for(let x=1; x<COLS-1; x++){
+          if(grid[y][x]==='B' && empty(x, y+1) && !(player.x===x && player.y===y+1)){
+            grid[y+1][x] = 'B';
+            grid[y][x] = ' ';
+            moved = true;
+          }
+        }
+      }
+    } while(moved);
+  }
+
+  function applyGravity(){
+    // fall while there is space below AND headroom is clear for the carried block
+    while(empty(player.x, player.y+1) && headClearAt(player.x, player.y+1)) player.y++;
+  }
+
+  function tryMove(dir){
+    const nx=player.x+dir;
+    // climb up 1 if next is solid and space above is empty (and headroom for carried block)
+    if(solid(nx, player.y) && empty(nx, player.y-1) && headClearAfterClimb(nx, player.y-1)) { player.x=nx; player.y--; return true; }
+    // walk flat if next is empty and has support beneath, with headroom
+    if(empty(nx, player.y) && solid(nx, player.y+1) && headClearAt(nx, player.y)) { player.x=nx; return true; }
+    // step down one if next is empty and below next is empty (auto step-down), with headroom
+    if(empty(nx, player.y) && empty(nx, player.y+1) && headClearAt(nx, player.y+1)) { player.x=nx; player.y++; return true; }
+    return false;
+  }
+
+  function tryPickOrDrop(){
+    const fx=player.x+player.face;
+    // pick (only if there's headroom to carry)
+    if(!player.carry && inb(fx, player.y) && grid[player.y][fx]==='B' && headClearAt(player.x, player.y)){
+      grid[player.y][fx]=' ';
+      player.carry=true;
+      settleWorld(); // blocks above now fall
+      return true;
+    }
+    // drop anywhere in front; it will fall if unsupported
+    if(player.carry && empty(fx, player.y)){
+      grid[player.y][fx]='B';
+      player.carry=false;
+      settleWorld();
+      return true;
+    }
+    return false;
+  }
+
+  function winCheck(){
+    if(player.x===exit.x && player.y===exit.y){
+      setTimeout(()=>{ if(li<LEVELS.length-1){ load(li+1); } else { alert('You beat all levels!'); } }, 50);
+      return true;
+    }
+    return false;
+  }
+
+  // ---------- Render helpers (photoreal-ish) ----------
+  function drawBackground(){
+    // Mine interior background
+    // base rock layer
+    ctx.fillStyle = tex.stone || '#2b2b2b';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    // dark vignette
+    const vg = ctx.createLinearGradient(0,0,0,canvas.height);
+    vg.addColorStop(0,'rgba(0,0,0,0.35)');
+    vg.addColorStop(1,'rgba(0,0,0,0.6)');
+    ctx.fillStyle = vg; ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    // timber supports every 4 tiles in world space
+    const step = 4;
+    const first = Math.floor(camX/step)*step;
+    for(let wx = first; wx < camX + VIEW_COLS; wx += step){
+      const sx = (wx - camX) * TILE;
+      const w = Math.max(6, Math.floor(TILE*0.18));
+      // posts
+      ctx.fillStyle = tex.wood || '#7b4a2a';
+      ctx.fillRect(sx, 0, w, canvas.height);
+      ctx.fillRect(sx + step*TILE - w, 0, w, canvas.height);
+      // header beam
+      ctx.fillRect(sx, 0, step*TILE, Math.max(6, Math.floor(TILE*0.2)));
+      // shadows on inner edges
+      ctx.fillStyle='rgba(0,0,0,0.25)';
+      ctx.fillRect(sx+w, 0, 2, canvas.height);
+      ctx.fillRect(sx + step*TILE - w - 2, 0, 2, canvas.height);
+    }
+
+    // mine rails near the bottom for ambience
+    const railY = canvas.height - Math.floor(TILE*1.3);
+    // sleepers
+    ctx.fillStyle = '#4e3f34';
+    for(let x=0; x<canvas.width; x += Math.max(18, TILE*0.9)){
+      ctx.fillRect(x, railY, Math.max(8, TILE*0.25), Math.max(6, TILE*0.18));
+    }
+    // metal rails
+    ctx.fillStyle = '#b6b6b6';
+    ctx.fillRect(0, railY - Math.max(3, Math.floor(TILE*0.08)), canvas.width, Math.max(2, Math.floor(TILE*0.06)));
+    ctx.fillRect(0, railY + Math.max(10, Math.floor(TILE*0.22)), canvas.width, Math.max(2, Math.floor(TILE*0.06)));
+  }
+  function drawWall(x,y){
+    const px=(x - camX)*TILE, py=y*TILE;
+    ctx.fillStyle = tex.stone; ctx.fillRect(px,py,TILE,TILE);
+    // subtle brick lines
+    ctx.strokeStyle = 'rgba(0,0,0,0.15)'; ctx.lineWidth=1; ctx.beginPath();
+    ctx.moveTo(px, py+TILE/2); ctx.lineTo(px+TILE, py+TILE/2);
+    ctx.moveTo(px+TILE/2, py); ctx.lineTo(px+TILE/2, py+TILE/2);
+    ctx.moveTo(px+TILE/4, py+TILE/2); ctx.lineTo(px+TILE/4, py+TILE);
+    ctx.stroke();
+  }
+
+  function drawBoulder(x,y){
+    const px=(x - camX)*TILE, py=y*TILE;
+    const cx = px + TILE/2, cy = py + TILE/2;
+    const r = TILE*0.45;
+    // seeded randomness so boulders look consistent per tile
+    const seed = (x*73856093) ^ (y*19349663);
+    function sRand(n){ // simple Mulberry32
+      let t = n + 0x6D2B79F5; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    }
+    // irregular outline
+    const pts = 12;
+    ctx.save();
+    ctx.beginPath();
+    for(let i=0;i<pts;i++){
+      const a = (i/pts)*Math.PI*2;
+      const j = sRand(seed + i) * 0.35 - 0.15; // jitter
+      const rr = r * (1 + j);
+      const pxp = cx + Math.cos(a)*rr;
+      const pyp = cy + Math.sin(a)*rr;
+      if(i===0) ctx.moveTo(pxp,pyp); else ctx.lineTo(pxp,pyp);
+    }
+    ctx.closePath();
+    // base fill with radial shading
+    const grad = ctx.createRadialGradient(cx, cy, r*0.2, cx, cy, r);
+    grad.addColorStop(0,'#bdb9b2');
+    grad.addColorStop(1,'#5e5a55');
+    ctx.fillStyle = grad; ctx.fill();
+    // overlay rock noise clipped to shape
+    ctx.clip();
+    ctx.globalAlpha = 0.3; ctx.fillStyle = tex.rock; ctx.fillRect(px,py,TILE,TILE);
+    ctx.globalAlpha = 1;
+    // cracks
+    ctx.strokeStyle='rgba(40,40,40,0.5)'; ctx.lineWidth = Math.max(1, TILE*0.05);
+    for(let i=0;i<3;i++){
+      const a1 = sRand(seed+100+i)*Math.PI*2;
+      const a2 = a1 + (sRand(seed+200+i)-0.5)*1.0;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a1)*r*0.6, cy + Math.sin(a1)*r*0.6);
+      ctx.lineTo(cx + Math.cos(a2)*r*0.9, cy + Math.sin(a2)*r*0.9);
+      ctx.stroke();
+    }
+    // shadow under boulder
+    ctx.restore();
+    ctx.fillStyle='rgba(0,0,0,0.18)';
+    ctx.beginPath(); ctx.ellipse(cx, py+TILE-3, TILE*0.28, 3, 0, 0, Math.PI*2); ctx.fill();
+  }
+
+  function drawSteel(x,y){
+    const px=(x - camX)*TILE, py=y*TILE;
+    ctx.fillStyle = tex.steel; ctx.fillRect(px,py,TILE,TILE);
+    // rivets
+    ctx.fillStyle='#111'; const r=2;
+    ctx.fillRect(px+3,py+3,r,r); ctx.fillRect(px+TILE-5,py+3,r,r);
+    ctx.fillRect(px+3,py+TILE-5,r,r); ctx.fillRect(px+TILE-5,py+TILE-5,r,r);
+  }
+
+  function drawTileDoor(x,y){
+    const px=(x - camX)*TILE, py=y*TILE;
+    ctx.fillStyle = tex.wood; ctx.fillRect(px,py,TILE,TILE);
+    // door frame shading
+    ctx.strokeStyle='rgba(0,0,0,0.4)'; ctx.lineWidth=2; ctx.strokeRect(px+2,py+2,TILE-4,TILE-4);
+    // handle
+    ctx.fillStyle='#caa85a'; ctx.fillRect(px+TILE-7, py+TILE/2, 3, 3);
+  }
+
+  function drawMiner(x,y,face,carry){
+    const px=(x - camX)*TILE, py=y*TILE;
+    const u = TILE/20;                 // unit for proportional drawing
+    const top = py + 3*u;              // shorter miner to fit under ceilings
+    // shadow
+    ctx.fillStyle='rgba(0,0,0,0.2)';
+    ctx.beginPath(); ctx.ellipse(px+TILE/2, py+TILE-2*u, TILE/3, 3*u, 0, 0, Math.PI*2); ctx.fill();
+    // boots
+    ctx.fillStyle='#2b2b2b'; ctx.fillRect(px+5*u, top+13*u, 4*u, 3*u); ctx.fillRect(px+TILE-9*u, top+13*u, 4*u, 3*u);
+    // legs
+    ctx.fillStyle='#1e3a8a'; ctx.fillRect(px+6*u, top+9*u, TILE-12*u, 4*u);
+    // torso with light shading
+    const tgrad = ctx.createLinearGradient(px, top+4*u, px, top+9*u);
+    tgrad.addColorStop(0,'#3c5fb6'); tgrad.addColorStop(1,'#274690');
+    ctx.fillStyle=tgrad; ctx.fillRect(px+6*u, top+4*u, TILE-12*u, 5*u);
+    // head
+    ctx.fillStyle='#f2c48d'; ctx.fillRect(px+8*u, top+1*u, TILE-16*u, 3*u);
+    // helmet
+    const hgrad = ctx.createLinearGradient(px, top-1*u, px, top+2*u);
+    hgrad.addColorStop(0,'#e0d28a'); hgrad.addColorStop(1,'#9e9153');
+    ctx.fillStyle=hgrad; ctx.fillRect(px+7*u, top-1*u, TILE-14*u, 2*u);
+    // lamp
+    ctx.fillStyle='#ffd84d'; if(face>0) ctx.fillRect(px+TILE-9*u, top-1*u, 3*u, 2*u); else ctx.fillRect(px+6*u, top-1*u, 3*u, 2*u);
+    // glow scaled with TILE
+    const gx = face>0 ? px+TILE : px; const gy = top+1*u; const r = Math.max(10*u, TILE*0.8);
+    const grad = ctx.createRadialGradient(gx, gy, 0, gx, gy, r);
+    grad.addColorStop(0,'rgba(255,236,128,0.35)'); grad.addColorStop(1,'rgba(255,236,128,0)');
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(gx, gy, r, 0, Math.PI*2); ctx.fill();
+    // carried block (uses same concrete texture)
+    if(carry){ drawBoulder(player.x, player.y-1); }
+  }
+
+  function drawLevelBanner(){
+    const bannerH = Math.max(18, Math.floor(TILE*0.6));
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(0,0,canvas.width,bannerH);
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${Math.max(12, Math.floor(TILE*0.55))}px system-ui`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(`Level ${li+1} / ${LEVELS.length}`, canvas.width/2, Math.floor(bannerH/2));
+    ctx.textAlign='start'; ctx.textBaseline='alphabetic';
+  }
+
+  function draw(){
+    updateCamera();
+    drawBackground();
+    drawLevelBanner();
+    const startX = Math.max(0, camX);
+    const endX = Math.min(COLS, camX + VIEW_COLS);
+    for(let y=0;y<ROWS;y++){
+      for(let x=startX; x<endX; x++){
+        const c=grid[y][x];
+        if(c==='#') drawWall(x,y);
+        else if(c==='X') drawSteel(x,y);
+        else if(c==='B') drawBoulder(x,y);
+      }
+    }
+    // exit as a door (draw only if within view)
+    if(exit.x>=startX && exit.x<endX) drawTileDoor(exit.x, exit.y);
+    // player miner (always within view by camera design)
+    drawMiner(player.x, player.y, player.face, player.carry);
+    
+  }
+
+  // ---------- Input (keyboard + on-screen buttons) ----------
+  function handleInput(action){
+    if(action==='reset'){ load(li); return; }
+    if(action==='next'){ load((li+1)%LEVELS.length); return; }
+    if(action==='pick'){
+    const now = performance.now();
+    if (now - lastPickMs < PICK_COOLDOWN) return; // debounce
+    lastPickMs = now;
+    if(tryPickOrDrop()) { applyGravity(); settleWorld(); draw(); winCheck(); }
+    return;
+  }
+    if(action==='left'){
+      const dir=-1;
+      if(player.face !== dir){ player.face = dir; draw(); return; }
+      if(tryMove(dir)) { applyGravity(); settleWorld(); draw(); winCheck(); } else { draw(); }
+      return;
+    }
+    if(action==='right'){
+      const dir=1;
+      if(player.face !== dir){ player.face = dir; draw(); return; }
+      if(tryMove(dir)) { applyGravity(); settleWorld(); draw(); winCheck(); } else { draw(); }
+      return;
+    }
+  }
+  // expose for possible external triggers
+  window.uiAction = handleInput;
+
+  // Attach button events (clicks + hold-to-repeat for arrows)
+  function addClick(id, action){ document.getElementById(id).addEventListener('click', ()=> handleInput(action)); }
+  addClick('btnReset','reset');
+  addClick('btnNext','next');
+  addClick('btnPick','pick');
+
+  // Hold-to-repeat with short initial delay
+  const HOLD_START_DELAY = 250;  // ms before repeat kicks in
+  const HOLD_REPEAT = 90;        // ms between repeats
+  // Debounce for pick/drop so Space doesn't toggle twice
+  const PICK_COOLDOWN = 180;    // ms
+  let lastPickMs = 0;
+  function addHoldRepeat(id, action){
+    const el = document.getElementById(id);
+    let tStart=null, tRepeat=null;
+    const start = (e)=>{
+      e.preventDefault();
+      handleInput(action); // single step immediately
+      clearTimeout(tStart); clearInterval(tRepeat);
+      tStart = setTimeout(()=>{ tRepeat = setInterval(()=> handleInput(action), HOLD_REPEAT); }, HOLD_START_DELAY);
+    };
+    const stop = ()=>{ clearTimeout(tStart); clearInterval(tRepeat); tStart=null; tRepeat=null; };
+    el.addEventListener('pointerdown', start);
+    el.addEventListener('pointerup', stop);
+    el.addEventListener('pointerleave', stop);
+    el.addEventListener('pointercancel', stop);
+  }
+  addHoldRepeat('btnLeft','left');
+  addHoldRepeat('btnRight','right');
+
+  document.addEventListener('keydown', (e)=>{
+    const k=e.key;
+    if(k==='r' || k==='R') return handleInput('reset');
+    if(k==='n' || k==='N') return handleInput('next');
+    if(k===' '||k==='Spacebar'||k==='Space'){ e.preventDefault(); if(e.repeat) return; return handleInput('pick'); }
+    if(k==='ArrowLeft') return handleInput('left');
+    if(k==='ArrowRight') return handleInput('right');
+  });
+
+  // ---------- Start ----------
+  // init AFTER we know rows/viewport so canvas matches 10x10 tiles
+  load(0);
+};
+</script>
+</body>
+</html>
